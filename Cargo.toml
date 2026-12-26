@@ -1,0 +1,26 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/swq-node",
+    "crates/swq-pool",
+    "crates/swq-wallet",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+
+[workspace.dependencies]
+# Consensus comes from the protocol repository, so the node and the miner can
+# never drift apart on what a valid block is.
+swq-core = { git = "https://github.com/goof313/SWARMQuantum", branch = "main" }
+swq-crypto = { git = "https://github.com/goof313/SWARMQuantum", branch = "main" }
+swq-chain = { git = "https://github.com/goof313/SWARMQuantum", branch = "main" }
+blake3 = "1"
+serde_json = "1"
+hex = "0.4"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1

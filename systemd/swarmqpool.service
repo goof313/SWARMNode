@@ -1,0 +1,21 @@
+[Unit]
+Description=SWARMQuantum mining pool
+After=swarmnode.service
+Requires=swarmnode.service
+
+[Service]
+Type=simple
+User=swarmq
+ExecStart=/home/swarmq/swarmquantum/bin/swarmqpool --key pool --fee 1 --scheme pplns
+Restart=always
+RestartSec=10
+# This process holds the hot payout key. Keep the wallet directory 0700 and
+# keep only an operating balance on it.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/home/swarmq/.swarmquantum
+
+[Install]
+WantedBy=multi-user.target

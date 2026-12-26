@@ -1,0 +1,20 @@
+[Unit]
+Description=SWARMQuantum node
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=swarmq
+ExecStart=/home/swarmq/swarmquantum/bin/swarmnode --datadir /home/swarmq/.swarmquantum
+Restart=always
+RestartSec=5
+# The node holds no keys, so it can be locked down hard.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/home/swarmq/.swarmquantum
+
+[Install]
+WantedBy=multi-user.target

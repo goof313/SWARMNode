@@ -1,0 +1,16 @@
+[package]
+name = "swq-wallet"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "swarmqwallet-cli"
+path = "src/main.rs"
+
+[dependencies]
+swq-core = { workspace = true }
+swq-crypto = { workspace = true }
+swq-chain = { workspace = true }
+blake3 = { workspace = true }
+serde_json = { workspace = true }
+hex = { workspace = true }
