@@ -204,9 +204,14 @@ fn dispatch(
                 "miner": b.txs.first().map(|t| t.to.to_string()).unwrap_or_default(),
             }))
         }
-        "getpeers" => Ok(json!({ "peers": p2p.peer_list() })),
+        "getpeers" => Ok(json!({
+            "peers": p2p.peer_list(),
+            "known": p2p.known_addresses(),
+        })),
         "addpeer" => {
             let a = params.get("addr").and_then(|v| v.as_str()).ok_or("addr required")?;
+            // Remember it too, so a manually added peer survives a restart.
+            p2p.remember_peer(a);
             p2p.connect(a);
             Ok(json!({ "ok": true }))
         }

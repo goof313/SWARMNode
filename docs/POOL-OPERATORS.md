@@ -107,3 +107,41 @@ their balance against any node:
 curl -s -X POST http://node:19777 \
   -d '{"method":"getbalance","params":{"address":"sqt1…"}}'
 ```
+
+
+## Finding the network
+
+A node needs to meet one peer; after that it manages itself. It gossips
+addresses with everyone it meets, writes what it learns to `peers.txt` in its
+data directory, and reconnects from that file on restart. A node that has run
+once does not need to be told about peers again.
+
+For the first contact it uses, in order:
+
+1. `--peer HOST:PORT` on the command line, repeatable.
+2. The addresses in `peers.txt` from previous runs.
+3. The DNS seeds compiled into the build.
+
+Seeds are hostnames rather than baked-in addresses, so a seed can be replaced
+without shipping a new client. They live in `DNS_SEEDS` in
+`crates/swq-node/src/p2p.rs`. **That list is empty until a public seed node
+exists**, which is why a node currently has to be pointed at a peer the first
+time it runs.
+
+The node keeps up to 8 outbound connections and tops them up every 30 seconds.
+It will not connect to itself: each node puts a random nonce in its handshake
+and drops any connection that answers with its own.
+
+### Running a seed node
+
+A seed node is an ordinary node that accepts inbound connections. It needs its
+P2P port reachable from outside:
+
+```
+swarmnode --datadir /var/lib/swarmnode --rpc 127.0.0.1:19777 --p2p 0.0.0.0:19778
+```
+
+Bind the RPC to localhost unless you intend to serve wallets with it. The P2P
+port must be open. Behind NAT, forward it: a node advertises only its port,
+and peers pair that with the address they see the connection arrive from, so
+the forwarded port has to match the one the node listens on.

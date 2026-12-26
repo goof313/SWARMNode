@@ -79,11 +79,15 @@ fn main() {
         println!("  tip              {}", hex::encode(c.tip().header.hash()));
     }
 
-    let p2p = P2p::new(Arc::clone(&chain), p2p_addr);
+    let p2p = P2p::new(Arc::clone(&chain), p2p_addr, Some(PathBuf::from(&datadir)));
     p2p.start_listener();
     for p in &peers {
+        p2p.remember_peer(p);
         p2p.connect(p);
     }
+    // Keeps outbound connections topped up, gossips addresses, and persists
+    // the address book so the node can find the network again by itself.
+    p2p.start_manager();
 
     if let Err(e) = rpc::serve(&rpc_addr, chain, p2p) {
         eprintln!("rpc server failed: {}", e);
