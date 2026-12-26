@@ -27,6 +27,7 @@ fn handle(mut stream: TcpStream, chain: Arc<Mutex<Chain>>, p2p: Arc<P2p>) -> std
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut line = String::new();
     reader.read_line(&mut line)?;
+    let is_preflight = line.starts_with("OPTIONS");
     let mut content_length = 0usize;
     loop {
         let mut h = String::new();
@@ -43,6 +44,22 @@ fn handle(mut stream: TcpStream, chain: Arc<Mutex<Chain>>, p2p: Arc<P2p>) -> std
             content_length = v.trim().parse().unwrap_or(0);
         }
     }
+    // A wallet served over HTTPS that calls a node on 127.0.0.1 is a
+    // public-to-private request, so the browser sends a preflight first and
+    // Chrome additionally demands the private-network header. Answer it, or
+    // the hosted wallet cannot reach a local node at all.
+    if is_preflight {
+        let resp = "HTTP/1.1 204 No Content\r\n\
+Access-Control-Allow-Origin: *\r\n\
+Access-Control-Allow-Methods: POST, OPTIONS\r\n\
+Access-Control-Allow-Headers: *\r\n\
+Access-Control-Allow-Private-Network: true\r\n\
+Access-Control-Max-Age: 86400\r\n\
+Content-Length: 0\r\nConnection: close\r\n\r\n";
+        stream.write_all(resp.as_bytes())?;
+        return Ok(());
+    }
+
     let mut body = vec![0u8; content_length];
     if content_length > 0 {
         reader.read_exact(&mut body)?;
@@ -60,7 +77,7 @@ fn handle(mut stream: TcpStream, chain: Arc<Mutex<Chain>>, p2p: Arc<P2p>) -> std
     };
     let text = payload.to_string();
     let resp = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: *\r\nAccess-Control-Allow-Private-Network: true\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
         text.len(),
         text
     );
