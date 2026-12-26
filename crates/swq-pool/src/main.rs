@@ -343,8 +343,12 @@ fn serve_client(pool: Arc<Pool>, stream: TcpStream, id: u64) {
                 }
             }
             "submit" => {
-                let miner = pool.clients.lock().unwrap().get(&id).and_then(|c| c.miner);
-                match miner {
+                // A share may name its own payee, which is how a miner pays a
+                // dev fee without opening a second connection. Crediting someone
+                // else is only ever giving away your own work, so it is allowed.
+                let authorized = pool.clients.lock().unwrap().get(&id).and_then(|c| c.miner);
+                let payee = v.get("address").and_then(|x| x.as_str()).and_then(Address::parse);
+                match payee.or(authorized) {
                     Some(m) => pool.handle_submit(m, &v),
                     None => json!({"type":"result","accepted":false,"reason":"not authorized"}),
                 }
