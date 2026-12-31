@@ -71,6 +71,9 @@ struct Pool {
     chain_id: u32,
     ledger: Mutex<Ledger>,
     job: Mutex<Option<Arc<Job>>>,
+    /// The job before this one, and when it was replaced. Work that was already on its
+    /// way when a new block landed is still real work and is still paid.
+    prev_job: Mutex<Option<(Arc<Job>, std::time::Instant)>>,
     clients: Mutex<HashMap<u64, Client>>,
     next_client: AtomicU64,
     next_job: AtomicU64,
@@ -190,7 +193,13 @@ impl Pool {
         let two_blocks = (block_work.saturating_mul(2)).min(u64::MAX as u128) as u64;
         self.ledger.lock().unwrap().set_window_target(two_blocks);
 
-        *self.job.lock().unwrap() = Some(Arc::clone(&job));
+        {
+            let mut cur = self.job.lock().unwrap();
+            if let Some(old) = cur.take() {
+                *self.prev_job.lock().unwrap() = Some((old, std::time::Instant::now()));
+            }
+            *cur = Some(Arc::clone(&job));
+        }
         println!("[pool] job {} for height {}  window {} attempts", job.id, height, two_blocks);
         self.broadcast_job(&job);
     }
@@ -202,10 +211,24 @@ impl Pool {
             return json!({"type":"result","accepted":false,"reason":"no job"});
         };
         let job_id = v.get("job_id").and_then(|x| x.as_u64()).unwrap_or(u64::MAX);
-        if job_id != job.id {
-            self.stale.fetch_add(1, Ordering::Relaxed);
-            return json!({"type":"result","accepted":false,"reason":"stale job"});
-        }
+        // A share for the job just replaced is paid like any other, for a few seconds. It
+        // cannot become a block (the node has dropped that template), but the work was real.
+        let mut is_prev = false;
+        let job = if job_id == job.id {
+            job
+        } else {
+            let prev = self.prev_job.lock().unwrap().clone();
+            match prev {
+                Some((pj, at)) if pj.id == job_id && at.elapsed() < Duration::from_secs(15) => {
+                    is_prev = true;
+                    pj
+                }
+                _ => {
+                    self.stale.fetch_add(1, Ordering::Relaxed);
+                    return json!({"type":"result","accepted":false,"reason":"stale job"});
+                }
+            }
+        };
         let (Some(nonce), Some(solution)) = (
             v.get("nonce").and_then(|x| x.as_u64()),
             v.get("solution").and_then(|x| x.as_u64()),
@@ -245,7 +268,7 @@ impl Pool {
         self.accepted.fetch_add(1, Ordering::Relaxed);
 
         // Does it also win the block?
-        if hash_meets_target(&ph, &job.block_target) {
+        if !is_prev && hash_meets_target(&ph, &job.block_target) {
             println!("[pool] share from {} clears the block target", miner);
             match self.node.call("submitblock", json!({
                 "template_id": job.template_id,
@@ -645,6 +668,7 @@ fn main() {
         chain_id: if testnet { CHAIN_ID_TESTNET } else { CHAIN_ID_MAINNET },
         ledger: Mutex::new(ledger),
         job: Mutex::new(None),
+        prev_job: Mutex::new(None),
         clients: Mutex::new(HashMap::new()),
         next_client: AtomicU64::new(1),
         next_job: AtomicU64::new(1),
