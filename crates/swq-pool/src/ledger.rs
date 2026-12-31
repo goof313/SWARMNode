@@ -289,6 +289,15 @@ impl Ledger {
         self.save();
     }
 
+    /// Undo a mark_paid when the payment did not go out.
+    pub fn unmark_paid(&mut self, miner: &Address, amount: u64) {
+        if let Some(a) = self.miners.get_mut(miner) {
+            a.pending = a.pending.saturating_add(amount);
+            a.paid = a.paid.saturating_sub(amount);
+        }
+        self.save();
+    }
+
     pub fn total_pending(&self) -> u64 {
         self.miners.values().map(|a| a.pending).sum()
     }

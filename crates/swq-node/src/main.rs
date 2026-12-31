@@ -87,7 +87,7 @@ fn main() {
         }
     };
     {
-        let c = chain.lock().unwrap();
+        let c = chain.lock().unwrap_or_else(|e| e.into_inner());
         println!("  height           {}", c.height());
         println!("  tip              {}", hex::encode(c.tip().header.hash()));
     }

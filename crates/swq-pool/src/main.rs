@@ -126,7 +126,7 @@ impl Pool {
         });
         // Write outside the lock: a slow miner may only hold up its own write, not the registry.
         let targets: Vec<(u64, TcpStream)> = {
-            let clients = self.clients.lock().unwrap();
+            let clients = self.clients.lock().unwrap_or_else(|e| e.into_inner());
             clients.iter().filter_map(|(id, c)| c.out.try_clone().ok().map(|s| (*id, s))).collect()
         };
         let mut dead = Vec::new();
@@ -136,7 +136,7 @@ impl Pool {
             }
         }
         if !dead.is_empty() {
-            let mut clients = self.clients.lock().unwrap();
+            let mut clients = self.clients.lock().unwrap_or_else(|e| e.into_inner());
             for id in dead {
                 clients.remove(&id);
             }
@@ -151,7 +151,7 @@ impl Pool {
         // "unknown or expired template" and the pool sat on a dead job forever. So ask
         // for a new template only when the chain moved, or the current job is a minute old.
         const RENEW_AFTER: Duration = Duration::from_secs(60);
-        if let Some(j) = self.job.lock().unwrap().clone() {
+        if let Some(j) = self.job.lock().unwrap_or_else(|e| e.into_inner()).clone() {
             if j.born.elapsed() < RENEW_AFTER {
                 if let Ok(info) = self.node.call("getinfo", json!({})) {
                     if let Some(tip) = info.get("height").and_then(|x| x.as_u64()) {
@@ -173,7 +173,7 @@ impl Pool {
         let Some(block_target) = v.get("target").and_then(|x| x.as_str()).and_then(parse_hex32) else { return };
         let reward = v.get("reward").and_then(|x| x.as_u64()).unwrap_or(0);
 
-        let need = { self.job.lock().unwrap().as_ref().map(|j| j.height != height || j.born.elapsed() >= RENEW_AFTER).unwrap_or(true) };
+        let need = { self.job.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|j| j.height != height || j.born.elapsed() >= RENEW_AFTER).unwrap_or(true) };
         if !need { return; }
 
         let share_target = self.derive_share_target(&block_target);
@@ -191,12 +191,12 @@ impl Pool {
         });
         let block_work = U256::from_be_bytes(&block_target).work_from_target();
         let two_blocks = (block_work.saturating_mul(2)).min(u64::MAX as u128) as u64;
-        self.ledger.lock().unwrap().set_window_target(two_blocks);
+        self.ledger.lock().unwrap_or_else(|e| e.into_inner()).set_window_target(two_blocks);
 
         {
-            let mut cur = self.job.lock().unwrap();
+            let mut cur = self.job.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(old) = cur.take() {
-                *self.prev_job.lock().unwrap() = Some((old, std::time::Instant::now()));
+                *self.prev_job.lock().unwrap_or_else(|e| e.into_inner()) = Some((old, std::time::Instant::now()));
             }
             *cur = Some(Arc::clone(&job));
         }
@@ -206,7 +206,7 @@ impl Pool {
 
     /// Check a submitted share and, when it clears the block target, send the block.
     fn handle_submit(&self, miner: Address, v: &Value) -> Value {
-        let job = { self.job.lock().unwrap().clone() };
+        let job = { self.job.lock().unwrap_or_else(|e| e.into_inner()).clone() };
         let Some(job) = job else {
             return json!({"type":"result","accepted":false,"reason":"no job"});
         };
@@ -217,7 +217,7 @@ impl Pool {
         let job = if job_id == job.id {
             job
         } else {
-            let prev = self.prev_job.lock().unwrap().clone();
+            let prev = self.prev_job.lock().unwrap_or_else(|e| e.into_inner()).clone();
             match prev {
                 Some((pj, at)) if pj.id == job_id && at.elapsed() < Duration::from_secs(15) => {
                     is_prev = true;
@@ -259,12 +259,12 @@ impl Pool {
 
         // Credit each distinct proof once. The check is the insert, so two copies racing
         // each other cannot both pass.
-        if !job.seen.lock().unwrap().insert((nonce, solution, traj_root)) {
+        if !job.seen.lock().unwrap_or_else(|e| e.into_inner()).insert((nonce, solution, traj_root)) {
             self.rejected.fetch_add(1, Ordering::Relaxed);
             return json!({"type":"result","accepted":false,"reason":"duplicate share"});
         }
         let weight = self.share_weight(&job.share_target);
-        self.ledger.lock().unwrap().add_share(miner, weight);
+        self.ledger.lock().unwrap_or_else(|e| e.into_inner()).add_share(miner, weight);
         self.accepted.fetch_add(1, Ordering::Relaxed);
 
         // Does it also win the block?
@@ -280,7 +280,7 @@ impl Pool {
                     let h = r.get("height").and_then(|x| x.as_u64()).unwrap_or(job.height);
                     let hash = r.get("hash").and_then(|x| x.as_str()).unwrap_or("").to_string();
                     println!("[pool] BLOCK {} accepted by the node: {}", h, hash);
-                    self.ledger.lock().unwrap().record_block(h, hash, job.reward, miner);
+                    self.ledger.lock().unwrap_or_else(|e| e.into_inner()).record_block(h, hash, job.reward, miner);
                     return json!({"type":"result","accepted":true,"block":true});
                 }
                 Err(e) => println!("[pool] node rejected our block: {}", e),
@@ -295,12 +295,12 @@ impl Pool {
             Ok(v) => v.get("height").and_then(|x| x.as_u64()).unwrap_or(0),
             Err(_) => return,
         };
-        let matured = { self.ledger.lock().unwrap().mature_blocks(tip) };
+        let matured = { self.ledger.lock().unwrap_or_else(|e| e.into_inner()).mature_blocks(tip) };
         if matured > 0 {
             println!("[pool] {} block(s) matured and credited", matured);
         }
 
-        let due = { self.ledger.lock().unwrap().due_payouts() };
+        let due = { self.ledger.lock().unwrap_or_else(|e| e.into_inner()).due_payouts() };
         if due.is_empty() { return; }
 
         let me = self.key.address();
@@ -308,7 +308,7 @@ impl Pool {
             Ok(v) => v,
             Err(e) => { eprintln!("[pool] cannot read pool balance: {}", e); return; }
         };
-        let balance = info.get("balance").and_then(|x| x.as_u64()).unwrap_or(0);
+        let mut balance = info.get("balance").and_then(|x| x.as_u64()).unwrap_or(0);
         let mut nonce = info.get("nonce").and_then(|x| x.as_u64()).unwrap_or(0);
 
         // One recipient per transaction: this chain uses an account model, so a
@@ -337,15 +337,20 @@ impl Pool {
             tx.signature = self.key.sign(&msg);
             let raw = hex::encode(tx.encode());
 
+            // Write the payment down BEFORE sending it. If the pool dies between the two, that
+            // one payment is recorded as paid but never sent (check the log and re-credit by
+            // hand); it can never be paid twice. A failed send is put back.
+            self.ledger.lock().unwrap_or_else(|e| e.into_inner()).mark_paid(&miner, amount);
             match self.node.call("sendrawtransaction", json!({ "hex": raw })) {
                 Ok(r) => {
                     let txid = r.get("txid").and_then(|x| x.as_str()).unwrap_or("").to_string();
                     println!("[pool] paid {} {}.{:08} SQT  tx {}", miner,
                         send_amount / COIN, send_amount % COIN, txid);
-                    self.ledger.lock().unwrap().mark_paid(&miner, amount);
                     nonce += 1;
+                    balance = balance.saturating_sub(send_amount.saturating_add(fee));
                 }
                 Err(e) => {
+                    self.ledger.lock().unwrap_or_else(|e| e.into_inner()).unmark_paid(&miner, amount);
                     eprintln!("[pool] payout to {} failed: {}", miner, e);
                     break;
                 }
@@ -354,7 +359,7 @@ impl Pool {
     }
 
     fn stats(&self) -> Value {
-        let l = self.ledger.lock().unwrap();
+        let l = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
         let miners: Vec<Value> = l.miners.iter().map(|(a, m)| json!({
             "address": a.to_string(),
             "shares": m.shares,
@@ -363,7 +368,7 @@ impl Pool {
         })).collect();
         json!({
             "version": VERSION,
-            "connected": self.clients.lock().unwrap().len(),
+            "connected": self.clients.lock().unwrap_or_else(|e| e.into_inner()).len(),
             "accepted": self.accepted.load(Ordering::Relaxed),
             "rejected": self.rejected.load(Ordering::Relaxed),
             "stale": self.stale.load(Ordering::Relaxed),
@@ -414,7 +419,7 @@ fn job_message(j: &Job) -> Value {
 fn serve_client(pool: Arc<Pool>, stream: TcpStream, id: u64) {
     let peer = stream.peer_addr().map(|a| a.to_string()).unwrap_or_default();
     let Ok(mut out) = stream.try_clone() else {
-        pool.clients.lock().unwrap().remove(&id);
+        pool.clients.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
         return;
     };
     let _ = stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
@@ -441,13 +446,13 @@ fn serve_client(pool: Arc<Pool>, stream: TcpStream, id: u64) {
             "authorize" => {
                 match v.get("address").and_then(|x| x.as_str()).and_then(Address::parse) {
                     Some(addr) => {
-                        if let Some(c) = pool.clients.lock().unwrap().get_mut(&id) {
+                        if let Some(c) = pool.clients.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&id) {
                             c.miner = Some(addr);
                         }
                         payees.insert(addr);
                         let _ = reader.get_ref().set_read_timeout(Some(IDLE_TIMEOUT));
                         println!("[pool] {} authorized as {}", peer, addr);
-                        let job = pool.job.lock().unwrap().clone();
+                        let job = pool.job.lock().unwrap_or_else(|e| e.into_inner()).clone();
                         if let Some(j) = job {
                             let _ = send_json(&mut out, &job_message(&j));
                         }
@@ -464,7 +469,7 @@ fn serve_client(pool: Arc<Pool>, stream: TcpStream, id: u64) {
                 // dev fee without opening a second connection. Crediting someone
                 // else is only ever giving away your own work, so it is allowed,
                 // but one connection may name only a couple of payees.
-                let authorized = pool.clients.lock().unwrap().get(&id).and_then(|c| c.miner);
+                let authorized = pool.clients.lock().unwrap_or_else(|e| e.into_inner()).get(&id).and_then(|c| c.miner);
                 let payee = v.get("address").and_then(|x| x.as_str()).and_then(Address::parse);
                 match payee.or(authorized) {
                     Some(m) => {
@@ -498,7 +503,7 @@ fn serve_client(pool: Arc<Pool>, stream: TcpStream, id: u64) {
             break;
         }
     }
-    pool.clients.lock().unwrap().remove(&id);
+    pool.clients.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
 }
 
 fn serve_stats(pool: Arc<Pool>, addr: String) {
@@ -711,7 +716,7 @@ fn main() {
         let id = pool.next_client.fetch_add(1, Ordering::SeqCst);
         {
             // Register before the thread starts, so the caps cannot be raced past.
-            let mut clients = pool.clients.lock().unwrap();
+            let mut clients = pool.clients.lock().unwrap_or_else(|e| e.into_inner());
             let from_ip = clients.values().filter(|c| c.ip == ip).count();
             if clients.len() >= MAX_CLIENTS || from_ip >= MAX_CLIENTS_PER_IP {
                 continue; // dropping the stream closes it
