@@ -22,6 +22,9 @@ fn main() {
     let mut p2p_addr = "0.0.0.0:19778".to_string();
     let mut peers: Vec<String> = Vec::new();
     let mut testnet = false;
+    // The one website allowed to call the RPC from a browser (the hosted wallet).
+    // "none" turns browser access off. Requests that name any other Origin are refused.
+    let mut cors_origin: Option<String> = Some("https://lifecompute.ai".to_string());
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -32,8 +35,12 @@ fn main() {
             "--p2p" => { i += 1; p2p_addr = args[i].clone(); }
             "--peer" => { i += 1; peers.push(args[i].clone()); }
             "--testnet" => { testnet = true; }
+            "--rpc-cors-origin" => {
+                i += 1;
+                cors_origin = if args[i] == "none" { None } else { Some(args[i].clone()) };
+            }
             "--help" | "-h" => {
-                println!("swarmnode [--datadir DIR] [--rpc ADDR] [--p2p ADDR] [--peer HOST:PORT] [--testnet]");
+                println!("swarmnode [--datadir DIR] [--rpc ADDR] [--p2p ADDR] [--peer HOST:PORT] [--testnet] [--rpc-cors-origin ORIGIN|none]");
                 return;
             }
             other => {
@@ -66,6 +73,12 @@ fn main() {
     }
     println!("  datadir          {}", datadir.display());
 
+    let _ = std::fs::create_dir_all(&datadir);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&datadir, std::fs::Permissions::from_mode(0o700));
+    }
     let chain = match Chain::open(&datadir, chain_id) {
         Ok(c) => Arc::new(Mutex::new(c)),
         Err(e) => {
@@ -89,7 +102,7 @@ fn main() {
     // the address book so the node can find the network again by itself.
     p2p.start_manager();
 
-    if let Err(e) = rpc::serve(&rpc_addr, chain, p2p) {
+    if let Err(e) = rpc::serve(&rpc_addr, chain, p2p, cors_origin) {
         eprintln!("rpc server failed: {}", e);
         std::process::exit(1);
     }

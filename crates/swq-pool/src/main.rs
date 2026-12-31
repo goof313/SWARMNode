@@ -15,9 +15,9 @@ mod rpc;
 use ledger::{Ledger, Scheme};
 use rpc::NodeRpc;
 use serde_json::{json, Value};
-use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Write};
-use std::net::{TcpListener, TcpStream};
+use std::collections::{HashMap, HashSet};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{IpAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -28,6 +28,21 @@ use swq_crypto::{Address, KeyPair};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+// --- limits on what a connecting stranger may cost the pool ------------------
+/// One JSON message per line; nothing legitimate comes close to this.
+const MAX_LINE: usize = 4096;
+const MAX_CLIENTS: usize = 512;
+const MAX_CLIENTS_PER_IP: usize = 16;
+/// A connection must authorize within this long, then may idle this long.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
+const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+/// A miner that stops reading must not stall the pool.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Rejected shares, junk lines and unknown methods tolerated before the connection is cut.
+const MAX_BAD_PER_CONN: u32 = 50;
+/// A connection may credit its own address plus one other (the miner's dev fee).
+const MAX_PAYEES_PER_CONN: usize = 2;
+
 struct Job {
     id: u64,
     template_id: u64,
@@ -37,11 +52,17 @@ struct Job {
     share_target: [u8; 32],
     ham: Arc<Hamiltonian>,
     reward: u64,
+    /// Shares already credited for this job. Without it one valid share can be
+    /// sent again and again, and every copy is paid.
+    seen: Mutex<HashSet<(u64, u64, [u8; 32])>>,
+    /// When this job was built, so a long-running one can be renewed.
+    born: std::time::Instant,
 }
 
 struct Client {
     out: TcpStream,
     miner: Option<Address>,
+    ip: IpAddr,
 }
 
 struct Pool {
@@ -50,6 +71,9 @@ struct Pool {
     chain_id: u32,
     ledger: Mutex<Ledger>,
     job: Mutex<Option<Arc<Job>>>,
+    /// The job before this one, and when it was replaced. Work that was already on its
+    /// way when a new block landed is still real work and is still paid.
+    prev_job: Mutex<Option<(Arc<Job>, std::time::Instant)>>,
     clients: Mutex<HashMap<u64, Client>>,
     next_client: AtomicU64,
     next_job: AtomicU64,
@@ -100,12 +124,42 @@ impl Pool {
             "block_target": hex::encode(job.block_target),
             "energy_gate": ENERGY_GATE,
         });
-        let mut clients = self.clients.lock().unwrap();
-        clients.retain(|_, c| send_json(&mut c.out, &msg).is_ok());
+        // Write outside the lock: a slow miner may only hold up its own write, not the registry.
+        let targets: Vec<(u64, TcpStream)> = {
+            let clients = self.clients.lock().unwrap();
+            clients.iter().filter_map(|(id, c)| c.out.try_clone().ok().map(|s| (*id, s))).collect()
+        };
+        let mut dead = Vec::new();
+        for (id, mut s) in targets {
+            if send_json(&mut s, &msg).is_err() {
+                dead.push(id);
+            }
+        }
+        if !dead.is_empty() {
+            let mut clients = self.clients.lock().unwrap();
+            for id in dead {
+                clients.remove(&id);
+            }
+        }
     }
 
     /// Ask the node for work and push it out when the height moves.
     fn refresh_job(&self) {
+        // The node keeps only its last 64 templates, and every getblocktemplate call makes
+        // one. Asking every few seconds pushed the job's own template out within about
+        // three minutes, after which a block that cleared the target was refused as
+        // "unknown or expired template" and the pool sat on a dead job forever. So ask
+        // for a new template only when the chain moved, or the current job is a minute old.
+        const RENEW_AFTER: Duration = Duration::from_secs(60);
+        if let Some(j) = self.job.lock().unwrap().clone() {
+            if j.born.elapsed() < RENEW_AFTER {
+                if let Ok(info) = self.node.call("getinfo", json!({})) {
+                    if let Some(tip) = info.get("height").and_then(|x| x.as_u64()) {
+                        if j.height == tip + 1 { return; }
+                    }
+                }
+            }
+        }
         let res = self.node.call("getblocktemplate", json!({ "address": self.key.address().to_string() }));
         let Ok(v) = res else {
             eprintln!("[pool] node: {}", res.unwrap_err());
@@ -119,7 +173,7 @@ impl Pool {
         let Some(block_target) = v.get("target").and_then(|x| x.as_str()).and_then(parse_hex32) else { return };
         let reward = v.get("reward").and_then(|x| x.as_u64()).unwrap_or(0);
 
-        let need = { self.job.lock().unwrap().as_ref().map(|j| j.height != height).unwrap_or(true) };
+        let need = { self.job.lock().unwrap().as_ref().map(|j| j.height != height || j.born.elapsed() >= RENEW_AFTER).unwrap_or(true) };
         if !need { return; }
 
         let share_target = self.derive_share_target(&block_target);
@@ -132,12 +186,20 @@ impl Pool {
             share_target,
             ham: Arc::new(Hamiltonian::from_seed(&seed)),
             reward,
+            seen: Mutex::new(HashSet::new()),
+            born: std::time::Instant::now(),
         });
         let block_work = U256::from_be_bytes(&block_target).work_from_target();
         let two_blocks = (block_work.saturating_mul(2)).min(u64::MAX as u128) as u64;
         self.ledger.lock().unwrap().set_window_target(two_blocks);
 
-        *self.job.lock().unwrap() = Some(Arc::clone(&job));
+        {
+            let mut cur = self.job.lock().unwrap();
+            if let Some(old) = cur.take() {
+                *self.prev_job.lock().unwrap() = Some((old, std::time::Instant::now()));
+            }
+            *cur = Some(Arc::clone(&job));
+        }
         println!("[pool] job {} for height {}  window {} attempts", job.id, height, two_blocks);
         self.broadcast_job(&job);
     }
@@ -149,10 +211,24 @@ impl Pool {
             return json!({"type":"result","accepted":false,"reason":"no job"});
         };
         let job_id = v.get("job_id").and_then(|x| x.as_u64()).unwrap_or(u64::MAX);
-        if job_id != job.id {
-            self.stale.fetch_add(1, Ordering::Relaxed);
-            return json!({"type":"result","accepted":false,"reason":"stale job"});
-        }
+        // A share for the job just replaced is paid like any other, for a few seconds. It
+        // cannot become a block (the node has dropped that template), but the work was real.
+        let mut is_prev = false;
+        let job = if job_id == job.id {
+            job
+        } else {
+            let prev = self.prev_job.lock().unwrap().clone();
+            match prev {
+                Some((pj, at)) if pj.id == job_id && at.elapsed() < Duration::from_secs(15) => {
+                    is_prev = true;
+                    pj
+                }
+                _ => {
+                    self.stale.fetch_add(1, Ordering::Relaxed);
+                    return json!({"type":"result","accepted":false,"reason":"stale job"});
+                }
+            }
+        };
         let (Some(nonce), Some(solution)) = (
             v.get("nonce").and_then(|x| x.as_u64()),
             v.get("solution").and_then(|x| x.as_u64()),
@@ -181,12 +257,18 @@ impl Pool {
             return json!({"type":"result","accepted":false,"reason":"proof does not replay"});
         }
 
+        // Credit each distinct proof once. The check is the insert, so two copies racing
+        // each other cannot both pass.
+        if !job.seen.lock().unwrap().insert((nonce, solution, traj_root)) {
+            self.rejected.fetch_add(1, Ordering::Relaxed);
+            return json!({"type":"result","accepted":false,"reason":"duplicate share"});
+        }
         let weight = self.share_weight(&job.share_target);
         self.ledger.lock().unwrap().add_share(miner, weight);
         self.accepted.fetch_add(1, Ordering::Relaxed);
 
         // Does it also win the block?
-        if hash_meets_target(&ph, &job.block_target) {
+        if !is_prev && hash_meets_target(&ph, &job.block_target) {
             println!("[pool] share from {} clears the block target", miner);
             match self.node.call("submitblock", json!({
                 "template_id": job.template_id,
@@ -304,15 +386,55 @@ impl Pool {
     }
 }
 
+/// One line of at most MAX_LINE bytes. Longer, or cut off before its newline, is an error.
+fn read_line_bounded<R: BufRead>(r: &mut R, buf: &mut Vec<u8>) -> std::io::Result<bool> {
+    buf.clear();
+    let n = Read::by_ref(r).take(MAX_LINE as u64 + 1).read_until(b'\n', buf)?;
+    if n == 0 {
+        return Ok(false);
+    }
+    if buf.len() > MAX_LINE || buf.last() != Some(&b'\n') {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "line too long"));
+    }
+    Ok(true)
+}
+
+fn job_message(j: &Job) -> Value {
+    json!({
+        "type": "job",
+        "job_id": j.id,
+        "height": j.height,
+        "seed": hex::encode(j.seed),
+        "share_target": hex::encode(j.share_target),
+        "block_target": hex::encode(j.block_target),
+        "energy_gate": ENERGY_GATE,
+    })
+}
+
 fn serve_client(pool: Arc<Pool>, stream: TcpStream, id: u64) {
     let peer = stream.peer_addr().map(|a| a.to_string()).unwrap_or_default();
-    let Ok(out) = stream.try_clone() else { return };
-    pool.clients.lock().unwrap().insert(id, Client { out, miner: None });
+    let Ok(mut out) = stream.try_clone() else {
+        pool.clients.lock().unwrap().remove(&id);
+        return;
+    };
+    let _ = stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
+    let _ = out.set_write_timeout(Some(WRITE_TIMEOUT));
 
-    let reader = BufReader::new(stream);
-    for line in reader.lines() {
-        let Ok(line) = line else { break };
-        let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+    let mut reader = BufReader::new(stream);
+    let mut buf: Vec<u8> = Vec::with_capacity(512);
+    let mut bad = 0u32;
+    let mut payees: HashSet<Address> = HashSet::new();
+    loop {
+        match read_line_bounded(&mut reader, &mut buf) {
+            Ok(true) => {}
+            _ => break, // closed, timed out, or sent an oversized line
+        }
+        let Ok(v) = serde_json::from_slice::<Value>(&buf) else {
+            bad += 1;
+            if bad > MAX_BAD_PER_CONN { break; }
+            continue;
+        };
         let method = v.get("method").and_then(|m| m.as_str()).unwrap_or("");
 
         let reply: Value = match method {
@@ -322,43 +444,58 @@ fn serve_client(pool: Arc<Pool>, stream: TcpStream, id: u64) {
                         if let Some(c) = pool.clients.lock().unwrap().get_mut(&id) {
                             c.miner = Some(addr);
                         }
+                        payees.insert(addr);
+                        let _ = reader.get_ref().set_read_timeout(Some(IDLE_TIMEOUT));
                         println!("[pool] {} authorized as {}", peer, addr);
                         let job = pool.job.lock().unwrap().clone();
                         if let Some(j) = job {
-                            if let Some(c) = pool.clients.lock().unwrap().get_mut(&id) {
-                                let _ = send_json(&mut c.out, &json!({
-                                    "type": "job",
-                                    "job_id": j.id,
-                                    "height": j.height,
-                                    "seed": hex::encode(j.seed),
-                                    "share_target": hex::encode(j.share_target),
-                                    "block_target": hex::encode(j.block_target),
-                                    "energy_gate": ENERGY_GATE,
-                                }));
-                            }
+                            let _ = send_json(&mut out, &job_message(&j));
                         }
                         json!({"type":"authorized","ok":true})
                     }
-                    None => json!({"type":"authorized","ok":false,"reason":"bad address"}),
+                    None => {
+                        bad += 1;
+                        json!({"type":"authorized","ok":false,"reason":"bad address"})
+                    }
                 }
             }
             "submit" => {
                 // A share may name its own payee, which is how a miner pays a
                 // dev fee without opening a second connection. Crediting someone
-                // else is only ever giving away your own work, so it is allowed.
+                // else is only ever giving away your own work, so it is allowed,
+                // but one connection may name only a couple of payees.
                 let authorized = pool.clients.lock().unwrap().get(&id).and_then(|c| c.miner);
                 let payee = v.get("address").and_then(|x| x.as_str()).and_then(Address::parse);
                 match payee.or(authorized) {
-                    Some(m) => pool.handle_submit(m, &v),
-                    None => json!({"type":"result","accepted":false,"reason":"not authorized"}),
+                    Some(m) => {
+                        payees.insert(m);
+                        if authorized.is_none() || payees.len() > MAX_PAYEES_PER_CONN {
+                            bad += 1;
+                            json!({"type":"result","accepted":false,"reason":"payee not allowed"})
+                        } else {
+                            let r = pool.handle_submit(m, &v);
+                            let accepted = r.get("accepted").and_then(|x| x.as_bool()).unwrap_or(false);
+                            let stale = r.get("reason").and_then(|x| x.as_str()) == Some("stale job");
+                            if !accepted && !stale { bad += 1; }
+                            r
+                        }
+                    }
+                    None => {
+                        bad += 1;
+                        json!({"type":"result","accepted":false,"reason":"not authorized"})
+                    }
                 }
             }
-            _ => json!({"type":"error","reason":"unknown method"}),
+            _ => {
+                bad += 1;
+                json!({"type":"error","reason":"unknown method"})
+            }
         };
 
-        let mut clients = pool.clients.lock().unwrap();
-        if let Some(c) = clients.get_mut(&id) {
-            if send_json(&mut c.out, &reply).is_err() { break; }
+        if send_json(&mut out, &reply).is_err() { break; }
+        if bad > MAX_BAD_PER_CONN {
+            println!("[pool] {} sent too many bad messages; disconnecting", peer);
+            break;
         }
     }
     pool.clients.lock().unwrap().remove(&id);
@@ -372,9 +509,13 @@ fn serve_stats(pool: Arc<Pool>, addr: String) {
     println!("[pool] stats on http://{}", addr);
     for s in listener.incoming() {
         let Ok(mut s) = s else { continue };
+        let _ = s.set_write_timeout(Some(Duration::from_secs(2)));
         let body = pool.stats().to_string();
+        // No Access-Control-Allow-Origin: any web page could otherwise read every
+        // miner's address and balance from a pool bound to localhost. Put a reverse
+        // proxy in front, with its own CORS rule, to publish these.
         let resp = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
             body.len(), body
         );
         let _ = s.write_all(resp.as_bytes());
@@ -390,7 +531,7 @@ fn main() {
     let mut fee_percent = 1.0f64;
     let mut min_payout_sqt = 1.0f64;
     let mut confirmations = 10u64;
-    let mut share_factor = 4096u64;
+    let mut share_factor = 128u64;
     let mut scheme = Scheme::Pplns;
     let mut testnet = false;
     let mut datadir = PathBuf::from(
@@ -440,6 +581,17 @@ fn main() {
 
     let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
     let key_path = format!("{}/.swarmquantum/wallets/{}.key", home, key_name);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(m) = std::fs::metadata(&key_path) {
+            if m.permissions().mode() & 0o077 != 0 {
+                eprintln!("refusing to start: {} is readable by other users.", key_path);
+                eprintln!("fix it with: chmod 600 {}", key_path);
+                std::process::exit(1);
+            }
+        }
+    }
     let Ok(text) = std::fs::read_to_string(&key_path) else {
         eprintln!("cannot read pool key at {}", key_path);
         eprintln!("create one with: swarmqwallet-cli new {}", key_name);
@@ -457,6 +609,11 @@ fn main() {
     };
 
     let _ = std::fs::create_dir_all(&datadir);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&datadir, std::fs::Permissions::from_mode(0o700));
+    }
     // Under PPS a share is worth its expected contribution to a block reward,
     // less the pool fee: one block is worth share_factor shares.
     let pps_rate = ((swq_chain::BLOCK_SUBSIDY as f64 * (1.0 - fee_percent / 100.0))
@@ -511,6 +668,7 @@ fn main() {
         chain_id: if testnet { CHAIN_ID_TESTNET } else { CHAIN_ID_MAINNET },
         ledger: Mutex::new(ledger),
         job: Mutex::new(None),
+        prev_job: Mutex::new(None),
         clients: Mutex::new(HashMap::new()),
         next_client: AtomicU64::new(1),
         next_job: AtomicU64::new(1),
@@ -548,7 +706,18 @@ fn main() {
     println!("[pool] miners connect on {}", bind);
     for s in listener.incoming() {
         let Ok(s) = s else { continue };
+        let Ok(ip) = s.peer_addr().map(|a| a.ip()) else { continue };
+        let Ok(out) = s.try_clone() else { continue };
         let id = pool.next_client.fetch_add(1, Ordering::SeqCst);
+        {
+            // Register before the thread starts, so the caps cannot be raced past.
+            let mut clients = pool.clients.lock().unwrap();
+            let from_ip = clients.values().filter(|c| c.ip == ip).count();
+            if clients.len() >= MAX_CLIENTS || from_ip >= MAX_CLIENTS_PER_IP {
+                continue; // dropping the stream closes it
+            }
+            clients.insert(id, Client { out, miner: None, ip });
+        }
         let p = Arc::clone(&pool);
         std::thread::spawn(move || serve_client(p, s, id));
     }

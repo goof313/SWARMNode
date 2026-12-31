@@ -5,16 +5,41 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-User=swarmq
-ExecStart=/home/swarmq/swarmquantum/bin/swarmnode --datadir /home/swarmq/.swarmquantum
+User=swarmnode
+ExecStart=/usr/local/bin/swarmnode --datadir /var/lib/swarmnode --rpc 127.0.0.1:19777 --p2p 0.0.0.0:19778
 Restart=always
 RestartSec=5
-# The node holds no keys, so it can be locked down hard.
+# The node holds no keys. It runs as its OWN user with its own state directory and
+# cannot see any home directory, so it cannot read the pool's wallet.
 NoNewPrivileges=true
 PrivateTmp=true
+PrivateDevices=true
 ProtectSystem=strict
-ProtectHome=read-only
-ReadWritePaths=/home/swarmq/.swarmquantum
+ProtectHome=true
+StateDirectory=swarmnode
+StateDirectoryMode=0700
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictAddressFamilies=AF_INET AF_INET6
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0077
+LimitNOFILE=4096
+LimitCORE=0
+MemoryMax=2G
+TasksMax=1024
 
 [Install]
 WantedBy=multi-user.target

@@ -5,61 +5,163 @@ use crate::p2p::P2p;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use swq_chain::{Transaction, COIN};
 use swq_crypto::Address;
 
-pub fn serve(addr: &str, chain: Arc<Mutex<Chain>>, p2p: Arc<P2p>) -> std::io::Result<()> {
+/// Limits on what any caller, local or not, may make the node hold or wait for.
+const MAX_HEADER_LINE: u64 = 8 * 1024;
+const MAX_HEADERS: usize = 64;
+const MAX_BODY: usize = 1024 * 1024;
+const RPC_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_RPC_CONNS: usize = 64;
+
+/// `cors_origin` is the one website allowed to call this node from a browser
+/// (the hosted wallet). Any other request that names an Origin is refused
+/// outright, because a page can POST without a preflight and the request would
+/// otherwise still run, response or no response.
+pub fn serve(
+    addr: &str,
+    chain: Arc<Mutex<Chain>>,
+    p2p: Arc<P2p>,
+    cors_origin: Option<String>,
+) -> std::io::Result<()> {
     let listener = TcpListener::bind(addr)?;
+    let loopback = listener
+        .local_addr()
+        .map(|a| a.ip().is_loopback())
+        .unwrap_or(false);
     println!("[rpc]  listening on http://{}", addr);
+    if !loopback {
+        println!("[rpc]  !! this address is not loopback: addpeer is disabled and anyone who can reach it can call the node");
+    }
+    match &cors_origin {
+        Some(o) => println!("[rpc]  browser access allowed only from {}", o),
+        None => println!("[rpc]  browser access disabled"),
+    }
+    let live = Arc::new(AtomicUsize::new(0));
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue };
+        if live.fetch_add(1, Ordering::SeqCst) >= MAX_RPC_CONNS {
+            live.fetch_sub(1, Ordering::SeqCst);
+            continue; // dropping the stream closes it
+        }
         let chain = Arc::clone(&chain);
         let p2p = Arc::clone(&p2p);
+        let live2 = Arc::clone(&live);
+        let cors = cors_origin.clone();
         std::thread::spawn(move || {
-            let _ = handle(stream, chain, p2p);
+            let _ = handle(stream, chain, p2p, loopback, cors.as_deref());
+            live2.fetch_sub(1, Ordering::SeqCst);
         });
     }
     Ok(())
 }
 
-fn handle(mut stream: TcpStream, chain: Arc<Mutex<Chain>>, p2p: Arc<P2p>) -> std::io::Result<()> {
+/// Read one line of at most MAX_HEADER_LINE bytes. A longer one is an error, not an allocation.
+fn read_limited_line(r: &mut BufReader<TcpStream>, line: &mut String) -> std::io::Result<usize> {
+    line.clear();
+    let n = Read::by_ref(r).take(MAX_HEADER_LINE + 1).read_line(line)?;
+    if n as u64 > MAX_HEADER_LINE {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "header line too long"));
+    }
+    Ok(n)
+}
+
+fn reply(stream: &mut TcpStream, status: &str, body: &str, origin: Option<&str>) -> std::io::Result<()> {
+    let cors = match origin {
+        Some(o) => format!(
+            "Access-Control-Allow-Origin: {o}\r\nVary: Origin\r\nAccess-Control-Allow-Headers: content-type\r\n\
+Access-Control-Allow-Methods: POST, OPTIONS\r\nAccess-Control-Allow-Private-Network: true\r\n"
+        ),
+        None => String::new(),
+    };
+    let resp = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{cors}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(resp.as_bytes())
+}
+
+fn handle(
+    mut stream: TcpStream,
+    chain: Arc<Mutex<Chain>>,
+    p2p: Arc<P2p>,
+    loopback: bool,
+    cors_origin: Option<&str>,
+) -> std::io::Result<()> {
+    stream.set_read_timeout(Some(RPC_TIMEOUT))?;
+    stream.set_write_timeout(Some(RPC_TIMEOUT))?;
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut line = String::new();
-    reader.read_line(&mut line)?;
+    read_limited_line(&mut reader, &mut line)?;
     let is_preflight = line.starts_with("OPTIONS");
     let mut content_length = 0usize;
-    loop {
+    let mut origin: Option<String> = None;
+    let mut host: Option<String> = None;
+    for _ in 0..MAX_HEADERS + 1 {
         let mut h = String::new();
-        if reader.read_line(&mut h)? == 0 {
+        if read_limited_line(&mut reader, &mut h)? == 0 {
             break;
         }
         let t = h.trim();
         if t.is_empty() {
             break;
         }
-        if let Some(v) = t.strip_prefix("Content-Length:") {
-            content_length = v.trim().parse().unwrap_or(0);
-        } else if let Some(v) = t.to_lowercase().strip_prefix("content-length:") {
-            content_length = v.trim().parse().unwrap_or(0);
+        let lower = t.to_lowercase();
+        if let Some(v) = lower.strip_prefix("content-length:") {
+            content_length = v.trim().parse().unwrap_or(usize::MAX);
+        } else if lower.starts_with("origin:") {
+            origin = Some(t["origin:".len()..].trim().to_string());
+        } else if lower.starts_with("host:") {
+            host = Some(lower["host:".len()..].trim().to_string());
         }
     }
-    // A wallet served over HTTPS that calls a node on 127.0.0.1 is a
-    // public-to-private request, so the browser sends a preflight first and
-    // Chrome additionally demands the private-network header. Answer it, or
-    // the hosted wallet cannot reach a local node at all.
+
+    // DNS rebinding: a page on evil.example can make its own name resolve to
+    // 127.0.0.1 and then talk to this node as "same origin". A loopback node
+    // therefore only answers requests that name itself.
+    if loopback {
+        if let Some(h) = &host {
+            let name = if let Some(rest) = h.strip_prefix('[') {
+                rest.split(']').next().unwrap_or("")
+            } else {
+                h.split(':').next().unwrap_or("")
+            };
+            if !(name == "127.0.0.1" || name == "localhost" || name == "::1") {
+                return reply(&mut stream, "403 Forbidden", "{\"error\":\"bad host\"}", None);
+            }
+        }
+    }
+
+    // A browser always names its Origin. Only the one allowed site may proceed.
+    let allowed_origin: Option<&str> = match (&origin, cors_origin) {
+        (None, _) => None,
+        (Some(o), Some(ok)) if o == ok => Some(ok),
+        (Some(_), _) => {
+            return reply(&mut stream, "403 Forbidden", "{\"error\":\"origin not allowed\"}", None);
+        }
+    };
+
     if is_preflight {
-        let resp = "HTTP/1.1 204 No Content\r\n\
-Access-Control-Allow-Origin: *\r\n\
-Access-Control-Allow-Methods: POST, OPTIONS\r\n\
-Access-Control-Allow-Headers: *\r\n\
-Access-Control-Allow-Private-Network: true\r\n\
-Access-Control-Max-Age: 86400\r\n\
-Content-Length: 0\r\nConnection: close\r\n\r\n";
-        stream.write_all(resp.as_bytes())?;
+        stream.write_all(
+            format!(
+                "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: {}\r\nVary: Origin\r\n\
+Access-Control-Allow-Methods: POST, OPTIONS\r\nAccess-Control-Allow-Headers: content-type\r\n\
+Access-Control-Allow-Private-Network: true\r\nAccess-Control-Max-Age: 600\r\nContent-Length: 0\r\n\
+Connection: close\r\n\r\n",
+                allowed_origin.unwrap_or("null")
+            )
+            .as_bytes(),
+        )?;
         return Ok(());
     }
 
+    if content_length > MAX_BODY {
+        return reply(&mut stream, "413 Payload Too Large", "{\"error\":\"body too large\"}", None);
+    }
     let mut body = vec![0u8; content_length];
     if content_length > 0 {
         reader.read_exact(&mut body)?;
@@ -70,19 +172,12 @@ Content-Length: 0\r\nConnection: close\r\n\r\n";
     let params = req.get("params").cloned().unwrap_or(json!({}));
     let id = req.get("id").cloned().unwrap_or(json!(1));
 
-    let result = dispatch(method, &params, &chain, &p2p);
+    let result = dispatch(method, &params, &chain, &p2p, loopback);
     let payload = match result {
         Ok(v) => json!({ "jsonrpc": "2.0", "id": id, "result": v }),
         Err(e) => json!({ "jsonrpc": "2.0", "id": id, "error": { "message": e } }),
     };
-    let text = payload.to_string();
-    let resp = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: *\r\nAccess-Control-Allow-Private-Network: true\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-        text.len(),
-        text
-    );
-    stream.write_all(resp.as_bytes())?;
-    Ok(())
+    reply(&mut stream, "200 OK", &payload.to_string(), allowed_origin)
 }
 
 fn dispatch(
@@ -90,6 +185,7 @@ fn dispatch(
     params: &Value,
     chain: &Arc<Mutex<Chain>>,
     p2p: &Arc<P2p>,
+    admin: bool,
 ) -> Result<Value, String> {
     match method {
         "getinfo" => {
@@ -209,7 +305,13 @@ fn dispatch(
             "known": p2p.known_addresses(),
         })),
         "addpeer" => {
+            if !admin {
+                return Err("addpeer is disabled on a non-loopback RPC".into());
+            }
             let a = params.get("addr").and_then(|v| v.as_str()).ok_or("addr required")?;
+            if a.parse::<std::net::SocketAddr>().is_err() {
+                return Err("addr must be IP:PORT".into());
+            }
             // Remember it too, so a manually added peer survives a restart.
             p2p.remember_peer(a);
             p2p.connect(a);
