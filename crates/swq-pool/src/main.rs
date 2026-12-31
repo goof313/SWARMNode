@@ -55,6 +55,8 @@ struct Job {
     /// Shares already credited for this job. Without it one valid share can be
     /// sent again and again, and every copy is paid.
     seen: Mutex<HashSet<(u64, u64, [u8; 32])>>,
+    /// When this job was built, so a long-running one can be renewed.
+    born: std::time::Instant,
 }
 
 struct Client {
@@ -140,6 +142,21 @@ impl Pool {
 
     /// Ask the node for work and push it out when the height moves.
     fn refresh_job(&self) {
+        // The node keeps only its last 64 templates, and every getblocktemplate call makes
+        // one. Asking every few seconds pushed the job's own template out within about
+        // three minutes, after which a block that cleared the target was refused as
+        // "unknown or expired template" and the pool sat on a dead job forever. So ask
+        // for a new template only when the chain moved, or the current job is a minute old.
+        const RENEW_AFTER: Duration = Duration::from_secs(60);
+        if let Some(j) = self.job.lock().unwrap().clone() {
+            if j.born.elapsed() < RENEW_AFTER {
+                if let Ok(info) = self.node.call("getinfo", json!({})) {
+                    if let Some(tip) = info.get("height").and_then(|x| x.as_u64()) {
+                        if j.height == tip + 1 { return; }
+                    }
+                }
+            }
+        }
         let res = self.node.call("getblocktemplate", json!({ "address": self.key.address().to_string() }));
         let Ok(v) = res else {
             eprintln!("[pool] node: {}", res.unwrap_err());
@@ -153,7 +170,7 @@ impl Pool {
         let Some(block_target) = v.get("target").and_then(|x| x.as_str()).and_then(parse_hex32) else { return };
         let reward = v.get("reward").and_then(|x| x.as_u64()).unwrap_or(0);
 
-        let need = { self.job.lock().unwrap().as_ref().map(|j| j.height != height).unwrap_or(true) };
+        let need = { self.job.lock().unwrap().as_ref().map(|j| j.height != height || j.born.elapsed() >= RENEW_AFTER).unwrap_or(true) };
         if !need { return; }
 
         let share_target = self.derive_share_target(&block_target);
@@ -167,6 +184,7 @@ impl Pool {
             ham: Arc::new(Hamiltonian::from_seed(&seed)),
             reward,
             seen: Mutex::new(HashSet::new()),
+            born: std::time::Instant::now(),
         });
         let block_work = U256::from_be_bytes(&block_target).work_from_target();
         let two_blocks = (block_work.saturating_mul(2)).min(u64::MAX as u128) as u64;
@@ -490,7 +508,7 @@ fn main() {
     let mut fee_percent = 1.0f64;
     let mut min_payout_sqt = 1.0f64;
     let mut confirmations = 10u64;
-    let mut share_factor = 4096u64;
+    let mut share_factor = 128u64;
     let mut scheme = Scheme::Pplns;
     let mut testnet = false;
     let mut datadir = PathBuf::from(
