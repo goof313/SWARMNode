@@ -26,7 +26,7 @@ echo "[2/4] fetching source"
 mkdir -p "$PREFIX"
 if [ -d "$PREFIX/src/.git" ]; then
   git -C "$PREFIX/src" fetch --depth 1 origin "$BRANCH"
-  git -C "$PREFIX/src" reset --hard "origin/$BRANCH"
+  git -C "$PREFIX/src" reset --hard FETCH_HEAD
 else
   rm -rf "$PREFIX/src"
   git clone --depth 1 -b "$BRANCH" "$REPO" "$PREFIX/src"
