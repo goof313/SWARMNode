@@ -1,9 +1,10 @@
 //! Peer-to-peer gossip over plain TCP with length-prefixed frames.
 
 use crate::chain::Chain;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -20,6 +21,20 @@ const MSG_GET_ADDR: u8 = 7;
 const MSG_ADDR: u8 = 8;
 /// Guard against a peer announcing an absurd frame size.
 const MAX_FRAME: u32 = 8 * 1024 * 1024;
+
+// --- limits on what an unauthenticated stranger may cost us -------------------
+/// Inbound connections held at once, and per source address. Each one is a thread.
+const MAX_INBOUND: usize = 64;
+const MAX_INBOUND_PER_IP: usize = 4;
+/// A new connection must send VERSION or VERACK within this long, or it is dropped.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+/// After the handshake a peer that says nothing for this long is dropped.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(600);
+/// A peer that stops reading must not stall us: writes give up after this.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Messages that cost real work (block replay, signature checks) allowed per window.
+const HEAVY_PER_WINDOW: u32 = 120;
+const HEAVY_WINDOW: Duration = Duration::from_secs(10);
 
 /// Hostnames resolved at startup to find the network for the first time.
 /// Each should resolve to one or more A records for nodes accepting inbound
@@ -70,13 +85,58 @@ pub struct P2p {
     /// can dial a peer that --peer is already connecting to, and the node ends
     /// up with two connections to the same node.
     dialing: Mutex<BTreeSet<String>>,
+    /// Inbound connections currently open, in total and per source address.
+    inbound: AtomicUsize,
+    inbound_ips: Mutex<BTreeMap<IpAddr, usize>>,
+    /// Accept private and loopback addresses learned by gossip (testnets, LAN labs).
+    allow_private: bool,
+}
+
+/// Releases an inbound slot when the connection ends, however it ends.
+struct InboundSlot {
+    p2p: Arc<P2p>,
+    ip: IpAddr,
+}
+
+impl Drop for InboundSlot {
+    fn drop(&mut self) {
+        self.p2p.inbound.fetch_sub(1, Ordering::SeqCst);
+        if let Ok(mut m) = self.p2p.inbound_ips.lock() {
+            if let Some(n) = m.get_mut(&self.ip) {
+                *n = n.saturating_sub(1);
+                if *n == 0 {
+                    m.remove(&self.ip);
+                }
+            }
+        }
+    }
+}
+
+/// True for an address a stranger could legitimately be reached at from the internet.
+fn is_public_ip(ip: &IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(a) => {
+            !(a.is_loopback() || a.is_private() || a.is_link_local() || a.is_unspecified()
+                || a.is_multicast() || a.is_broadcast() || a.is_documentation()
+                || a.octets()[0] == 0
+                || (a.octets()[0] == 100 && (a.octets()[1] & 0xC0) == 64)) // 100.64/10 carrier NAT
+        }
+        IpAddr::V6(a) => {
+            !(a.is_loopback() || a.is_unspecified() || a.is_multicast()
+                || (a.segments()[0] & 0xfe00) == 0xfc00      // unique local
+                || (a.segments()[0] & 0xffc0) == 0xfe80)     // link local
+        }
+    }
 }
 
 fn write_frame(s: &mut TcpStream, kind: u8, payload: &[u8]) -> std::io::Result<()> {
-    s.write_all(&MAGIC.to_le_bytes())?;
-    s.write_all(&[kind])?;
-    s.write_all(&(payload.len() as u32).to_le_bytes())?;
-    s.write_all(payload)?;
+    // One buffer, one write: a header can no longer be split by another thread's frame.
+    let mut buf = Vec::with_capacity(9 + payload.len());
+    buf.extend_from_slice(&MAGIC.to_le_bytes());
+    buf.push(kind);
+    buf.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    buf.extend_from_slice(payload);
+    s.write_all(&buf)?;
     s.flush()
 }
 
@@ -94,8 +154,13 @@ fn read_frame(s: &mut TcpStream) -> std::io::Result<(u8, Vec<u8>)> {
     if len > MAX_FRAME {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "frame too large"));
     }
-    let mut payload = vec![0u8; len as usize];
-    s.read_exact(&mut payload)?;
+    // Grow with the bytes that really arrive. Allocating `len` up front would let
+    // each idle connection pin 8 MiB just by announcing a frame it never sends.
+    let mut payload = Vec::new();
+    Read::by_ref(s).take(len as u64).read_to_end(&mut payload)?;
+    if payload.len() != len as usize {
+        return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "short frame"));
+    }
     Ok((k[0], payload))
 }
 
@@ -121,6 +186,9 @@ impl P2p {
             book: Mutex::new(BTreeSet::new()),
             book_path: datadir.map(|d| d.join("peers.txt")),
             dialing: Mutex::new(BTreeSet::new()),
+            inbound: AtomicUsize::new(0),
+            inbound_ips: Mutex::new(BTreeMap::new()),
+            allow_private: std::env::var("SWQ_ALLOW_PRIVATE_PEERS").map(|v| v == "1").unwrap_or(false),
         })
     }
 
@@ -234,7 +302,15 @@ impl P2p {
                 break;
             }
             if let Ok(a) = std::str::from_utf8(&payload[pos..pos + len]) {
-                self.remember(a);
+                // Gossip is the only way a stranger writes to our address book: refuse
+                // anything that is not a reachable public address, so nobody can make
+                // this node dial loopback, the LAN or an unspecified address.
+                let ok = a.parse::<std::net::SocketAddr>()
+                    .map(|sa| self.allow_private || (is_public_ip(&sa.ip()) && sa.port() != 0))
+                    .unwrap_or(false);
+                if ok {
+                    self.remember(a);
+                }
             }
             pos += len;
         }
@@ -337,11 +413,19 @@ impl P2p {
         }
         let candidates: Vec<String> = {
             let Ok(book) = self.book.lock() else { return };
-            book.iter()
+            let all: Vec<&String> = book
+                .iter()
                 .filter(|a| !connected.contains(*a) && **a != self.listen_addr)
-                .take(TARGET_OUTBOUND - have)
-                .cloned()
-                .collect()
+                .collect();
+            // Start somewhere different each pass. A sorted book always offering its first
+            // entries would let whoever owns the lowest-sorting addresses fill every slot.
+            let start = if all.is_empty() {
+                0
+            } else {
+                (SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as usize).unwrap_or(0)
+                    ^ (self.nonce as usize)) % all.len()
+            };
+            all.iter().cycle().skip(start).take(all.len().min(TARGET_OUTBOUND - have)).map(|a| (*a).clone()).collect()
         };
         for a in candidates {
             self.connect(&a);
@@ -412,8 +496,27 @@ impl P2p {
             println!("[p2p]  listening on {}", addr);
             for s in listener.incoming() {
                 let Ok(s) = s else { continue };
+                let Ok(ip) = s.peer_addr().map(|a| a.ip()) else { continue };
+                // Reserve a slot before spawning a thread for the stranger.
+                if me.inbound.fetch_add(1, Ordering::SeqCst) >= MAX_INBOUND {
+                    me.inbound.fetch_sub(1, Ordering::SeqCst);
+                    continue; // dropping the stream closes it
+                }
+                let over_ip = {
+                    let mut m = me.inbound_ips.lock().unwrap_or_else(|e| e.into_inner());
+                    let n = m.entry(ip).or_insert(0);
+                    if *n >= MAX_INBOUND_PER_IP { true } else { *n += 1; false }
+                };
+                if over_ip {
+                    me.inbound.fetch_sub(1, Ordering::SeqCst);
+                    continue;
+                }
+                let slot = InboundSlot { p2p: Arc::clone(&me), ip };
                 let me2 = Arc::clone(&me);
-                std::thread::spawn(move || me2.serve_peer(s, false));
+                std::thread::spawn(move || {
+                    let _slot = slot;
+                    me2.serve_peer(s, false)
+                });
             }
         });
     }
@@ -465,18 +568,46 @@ impl P2p {
             .map(|a| a.to_string())
             .unwrap_or_else(|_| "unknown".into());
         let Ok(out) = stream.try_clone() else { return };
+        let _ = stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
+        let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
+        let _ = out.set_write_timeout(Some(WRITE_TIMEOUT));
+        let _ = stream.set_nodelay(true);
 
         if initiator && write_frame(&mut stream, MSG_VERSION, &self.version_payload()).is_err() {
             return;
         }
         self.register(addr.clone(), out, initiator);
 
+        let mut shaken = false;
+        let mut window_start = std::time::Instant::now();
+        let mut heavy = 0u32;
         loop {
             match read_frame(&mut stream) {
                 Ok((kind, payload)) => {
+                    // Nothing but VERSION or VERACK is looked at until the peer has introduced itself.
+                    if !shaken && kind != MSG_VERSION && kind != MSG_VERACK {
+                        eprintln!("[p2p]  {} sent message {} before the handshake; dropping", addr, kind);
+                        break;
+                    }
+                    // Block replays and signature checks are the expensive messages: budget them.
+                    if matches!(kind, MSG_NEW_BLOCK | MSG_NEW_TX | MSG_GET_BLOCKS | MSG_BLOCK_BATCH) {
+                        if window_start.elapsed() > HEAVY_WINDOW {
+                            window_start = std::time::Instant::now();
+                            heavy = 0;
+                        }
+                        heavy += 1;
+                        if heavy > HEAVY_PER_WINDOW {
+                            eprintln!("[p2p]  {} is sending too much; dropping", addr);
+                            break;
+                        }
+                    }
                     if let Err(e) = self.handle(kind, &payload, &mut stream, &addr) {
                         eprintln!("[p2p]  {} error: {}", addr, e);
                         break;
+                    }
+                    if !shaken && (kind == MSG_VERSION || kind == MSG_VERACK) {
+                        shaken = true;
+                        let _ = stream.set_read_timeout(Some(IDLE_TIMEOUT));
                     }
                 }
                 Err(_) => break,

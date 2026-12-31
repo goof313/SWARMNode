@@ -1,7 +1,7 @@
 //! Chain manager: tip tracking, state replay, template construction, block intake.
 
 use crate::store::Store;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use swq_chain::*;
 use swq_core::{block_seed, Hamiltonian, ENERGY_GATE};
@@ -23,11 +23,19 @@ pub struct Template {
     pub seed: [u8; 32],
 }
 
+/// Most transactions the mempool holds, and most one account may have waiting at once.
+/// A transfer is about 3.8 KB, so the whole pool stays under about 20 MB.
+pub const MAX_MEMPOOL: usize = 5000;
+pub const MAX_MEMPOOL_PER_SENDER: usize = 16;
+/// How far past its current nonce an account may queue a transaction.
+pub const MAX_NONCE_AHEAD: u64 = 16;
+
 pub struct Chain {
     pub store: Store,
     pub state: State,
     pub chain_id: u32,
     pub mempool: Vec<Transaction>,
+    mempool_ids: HashSet<[u8; 32]>,
     pub templates: HashMap<u64, Template>,
     next_template_id: u64,
 }
@@ -40,6 +48,7 @@ impl Chain {
             state: State::default(),
             chain_id,
             mempool: Vec::new(),
+            mempool_ids: HashSet::new(),
             templates: HashMap::new(),
             next_template_id: 1,
         };
@@ -242,36 +251,48 @@ impl Chain {
         // Drop mined transactions from the mempool.
         let mined: Vec<[u8; 32]> = block.txs.iter().map(|t| t.txid()).collect();
         self.mempool.retain(|t| !mined.contains(&t.txid()));
+        self.mempool_ids = self.mempool.iter().map(|t| t.txid()).collect();
         self.templates.clear();
 
         Ok(block.header.hash())
     }
 
     /// Accept a transaction into the mempool after checking it fully.
+    ///
+    /// The cheap checks run first and the signature last: verifying an ML-DSA
+    /// signature costs real CPU, and anyone on the network can send us junk.
     pub fn accept_tx(&mut self, tx: Transaction) -> Result<[u8; 32], String> {
         if tx.kind != TxKind::Transfer {
             return Err("only transfers may be submitted".into());
         }
         let from = tx.from_address().ok_or("bad sender")?;
-        let msg = tx.signing_message(self.chain_id);
-        if !swq_crypto::verify_signature(&tx.pubkey, &msg, &tx.signature) {
-            return Err("invalid signature".into());
+        let cur_nonce = self.state.nonce(&from);
+        if tx.nonce < cur_nonce {
+            return Err(format!("nonce {} already used (account at {})", tx.nonce, cur_nonce));
         }
-        if tx.nonce < self.state.nonce(&from) {
-            return Err(format!(
-                "nonce {} already used (account at {})",
-                tx.nonce,
-                self.state.nonce(&from)
-            ));
+        if tx.nonce > cur_nonce.saturating_add(MAX_NONCE_AHEAD) {
+            return Err("nonce too far ahead".into());
         }
         let total = tx.amount.saturating_add(tx.fee);
         if self.state.balance(&from) < total {
             return Err("insufficient funds".into());
         }
         let id = tx.txid();
-        if self.mempool.iter().any(|t| t.txid() == id) {
+        if self.mempool_ids.contains(&id) {
             return Err("already in mempool".into());
         }
+        if self.mempool.len() >= MAX_MEMPOOL {
+            return Err("mempool is full".into());
+        }
+        let queued = self.mempool.iter().filter(|t| t.from_address() == Some(from)).count();
+        if queued >= MAX_MEMPOOL_PER_SENDER {
+            return Err("too many transactions waiting from this account".into());
+        }
+        let msg = tx.signing_message(self.chain_id);
+        if !swq_crypto::verify_signature(&tx.pubkey, &msg, &tx.signature) {
+            return Err("invalid signature".into());
+        }
+        self.mempool_ids.insert(id);
         self.mempool.push(tx);
         Ok(id)
     }

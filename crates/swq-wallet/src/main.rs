@@ -13,6 +13,11 @@ fn key_path(name: &str) -> PathBuf {
     let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
     let dir = PathBuf::from(format!("{}/.swarmquantum/wallets", home));
     let _ = std::fs::create_dir_all(&dir);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    }
     dir.join(format!("{}.key", name))
 }
 
@@ -20,7 +25,21 @@ fn save_key(name: &str, kp: &KeyPair) -> std::io::Result<PathBuf> {
     let p = key_path(name);
     let pk = kp.public_bytes();
     let sk = kp.secret_bytes();
-    let mut f = std::fs::File::create(&p)?;
+    // Created 0600 from the start: create-then-chmod leaves the secret readable in between.
+    let mut f = {
+        let mut o = std::fs::OpenOptions::new();
+        o.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            o.mode(0o600);
+        }
+        o.open(&p).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                std::io::Error::new(e.kind(), format!("{} already exists; refusing to overwrite a key", p.display()))
+            } else { e }
+        })?
+    };
     writeln!(f, "swq-key-v1")?;
     writeln!(f, "address {}", kp.address())?;
     writeln!(f, "public {}", hex::encode(&pk))?;

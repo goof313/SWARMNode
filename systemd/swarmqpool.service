@@ -6,15 +6,38 @@ Requires=swarmnode.service
 [Service]
 Type=simple
 User=swarmq
-ExecStart=/home/swarmq/swarmquantum/bin/swarmqpool --key pool --fee 1 --scheme pplns
+ExecStart=/usr/local/bin/swarmqpool --key pool --fee 1 --scheme pplns
 Restart=always
 RestartSec=10
 # This process holds the hot payout key. Keep the wallet directory 0700 and
 # keep only an operating balance on it.
 NoNewPrivileges=true
 PrivateTmp=true
+PrivateDevices=true
 ProtectSystem=strict
 ProtectHome=read-only
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictAddressFamilies=AF_INET AF_INET6
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0077
+LimitNOFILE=4096
+LimitCORE=0
+MemoryMax=2G
+TasksMax=1024
 ReadWritePaths=/home/swarmq/.swarmquantum
 
 [Install]
