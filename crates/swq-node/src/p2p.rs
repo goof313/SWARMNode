@@ -204,7 +204,7 @@ impl P2p {
     }
 
     fn version_payload(&self) -> Vec<u8> {
-        let h = self.chain.lock().unwrap().height();
+        let h = self.chain.lock().unwrap_or_else(|e| e.into_inner()).height();
         let mut v = Vec::with_capacity(18);
         v.extend_from_slice(&h.to_le_bytes());
         v.extend_from_slice(&self.nonce.to_le_bytes());
@@ -455,7 +455,7 @@ impl P2p {
     }
 
     pub fn peer_count(&self) -> usize {
-        self.peers.lock().unwrap().len()
+        self.peers.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 
     /// Peers as an operator wants to see them: the address a peer listens on,
@@ -550,7 +550,7 @@ impl P2p {
     }
 
     fn register(&self, addr: String, out: TcpStream, outbound: bool) {
-        self.peers.lock().unwrap().push(Peer {
+        self.peers.lock().unwrap_or_else(|e| e.into_inner()).push(Peer {
             addr,
             listen_addr: None,
             outbound,
@@ -559,7 +559,7 @@ impl P2p {
     }
 
     fn unregister(&self, addr: &str) {
-        self.peers.lock().unwrap().retain(|p| p.addr != addr);
+        self.peers.lock().unwrap_or_else(|e| e.into_inner()).retain(|p| p.addr != addr);
     }
 
     fn serve_peer(self: Arc<Self>, mut stream: TcpStream, initiator: bool) {
@@ -625,7 +625,7 @@ impl P2p {
     ) -> std::io::Result<()> {
         match kind {
             MSG_VERSION => {
-                let our_height = self.chain.lock().unwrap().height();
+                let our_height = self.chain.lock().unwrap_or_else(|e| e.into_inner()).height();
                 let Some((theirs, their_nonce, their_port)) = Self::parse_version(payload) else {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
@@ -666,7 +666,7 @@ impl P2p {
                     ));
                 }
                 self.learn_peer(conn_addr, stream, their_port);
-                let our_height = self.chain.lock().unwrap().height();
+                let our_height = self.chain.lock().unwrap_or_else(|e| e.into_inner()).height();
                 if theirs > our_height {
                     write_frame(stream, MSG_GET_BLOCKS, &(our_height + 1).to_le_bytes())?;
                 }
@@ -680,7 +680,7 @@ impl P2p {
             MSG_NEW_BLOCK => {
                 if let Some(b) = Block::decode(payload) {
                     let h = b.header.height;
-                    let res = { self.chain.lock().unwrap().accept_block(b.clone()) };
+                    let res = { self.chain.lock().unwrap_or_else(|e| e.into_inner()).accept_block(b.clone()) };
                     match res {
                         Ok(hash) => {
                             println!("[p2p]  accepted block {} {}", h, &hex::encode(hash)[..16]);
@@ -688,7 +688,7 @@ impl P2p {
                         }
                         Err(_) => {
                             // Likely a gap: ask for what we are missing.
-                            let our_height = self.chain.lock().unwrap().height();
+                            let our_height = self.chain.lock().unwrap_or_else(|e| e.into_inner()).height();
                             if h > our_height + 1 {
                                 write_frame(stream, MSG_GET_BLOCKS, &(our_height + 1).to_le_bytes())?;
                             }
@@ -702,7 +702,7 @@ impl P2p {
                     t.copy_from_slice(payload);
                     let from = u64::from_le_bytes(t);
                     let blocks: Vec<Vec<u8>> = {
-                        let c = self.chain.lock().unwrap();
+                        let c = self.chain.lock().unwrap_or_else(|e| e.into_inner());
                         let top = c.height();
                         (from..=top)
                             .take(64)
@@ -740,14 +740,14 @@ impl P2p {
                         break;
                     }
                     if let Some(b) = Block::decode(&payload[pos..pos + blen]) {
-                        if self.chain.lock().unwrap().accept_block(b).is_ok() {
+                        if self.chain.lock().unwrap_or_else(|e| e.into_inner()).accept_block(b).is_ok() {
                             applied += 1;
                         }
                     }
                     pos += blen;
                 }
                 if applied > 0 {
-                    let h = self.chain.lock().unwrap().height();
+                    let h = self.chain.lock().unwrap_or_else(|e| e.into_inner()).height();
                     println!("[p2p]  synced {} block(s), height now {}", applied, h);
                     write_frame(stream, MSG_GET_BLOCKS, &(h + 1).to_le_bytes())?;
                 }
@@ -755,7 +755,7 @@ impl P2p {
             MSG_NEW_TX => {
                 let mut pos = 0usize;
                 if let Some(tx) = Transaction::decode(payload, &mut pos) {
-                    let _ = self.chain.lock().unwrap().accept_tx(tx);
+                    let _ = self.chain.lock().unwrap_or_else(|e| e.into_inner()).accept_tx(tx);
                 }
             }
             _ => {}
@@ -769,14 +769,28 @@ impl P2p {
     }
 
     pub fn broadcast_block(&self, b: &Block) {
-        let payload = b.encode();
-        let mut peers = self.peers.lock().unwrap();
-        peers.retain_mut(|p| write_frame(&mut p.out, MSG_NEW_BLOCK, &payload).is_ok());
+        self.write_to_all(MSG_NEW_BLOCK, &b.encode());
+    }
+
+    /// Send one message to every peer. The sockets are cloned under the lock and written
+    /// to outside it, so one stalled peer cannot hold up everything that needs the list.
+    fn write_to_all(&self, kind: u8, payload: &[u8]) {
+        let targets: Vec<(String, TcpStream)> = {
+            let peers = self.peers.lock().unwrap_or_else(|e| e.into_inner());
+            peers.iter().filter_map(|p| p.out.try_clone().ok().map(|s| (p.addr.clone(), s))).collect()
+        };
+        let mut dead: Vec<String> = Vec::new();
+        for (addr, mut s) in targets {
+            if write_frame(&mut s, kind, payload).is_err() {
+                dead.push(addr);
+            }
+        }
+        if !dead.is_empty() {
+            self.peers.lock().unwrap_or_else(|e| e.into_inner()).retain(|p| !dead.contains(&p.addr));
+        }
     }
 
     pub fn broadcast_tx(&self, t: &Transaction) {
-        let payload = t.encode();
-        let mut peers = self.peers.lock().unwrap();
-        peers.retain_mut(|p| write_frame(&mut p.out, MSG_NEW_TX, &payload).is_ok());
+        self.write_to_all(MSG_NEW_TX, &t.encode());
     }
 }

@@ -189,7 +189,7 @@ fn dispatch(
 ) -> Result<Value, String> {
     match method {
         "getinfo" => {
-            let c = chain.lock().unwrap();
+            let c = chain.lock().unwrap_or_else(|e| e.into_inner());
             let tip = c.tip();
             Ok(json!({
                 "height": c.height(),
@@ -210,7 +210,7 @@ fn dispatch(
                 .and_then(|v| v.as_str())
                 .ok_or("address required")?;
             let addr = Address::parse(addr_s).ok_or("bad address")?;
-            let mut c = chain.lock().unwrap();
+            let mut c = chain.lock().unwrap_or_else(|e| e.into_inner());
             let t = c.build_template(addr);
             Ok(json!({
                 "template_id": t.id,
@@ -241,7 +241,7 @@ fn dispatch(
             traj_root.copy_from_slice(&tr);
 
             let (hash, block) = {
-                let mut c = chain.lock().unwrap();
+                let mut c = chain.lock().unwrap_or_else(|e| e.into_inner());
                 let h = c.submit_solution(tid, nonce, solution, traj_root)?;
                 let b = c.tip();
                 (h, b)
@@ -261,7 +261,7 @@ fn dispatch(
         "getbalance" => {
             let addr_s = params.get("address").and_then(|v| v.as_str()).ok_or("address required")?;
             let addr = Address::parse(addr_s).ok_or("bad address")?;
-            let c = chain.lock().unwrap();
+            let c = chain.lock().unwrap_or_else(|e| e.into_inner());
             let bal = c.state.balance(&addr);
             Ok(json!({
                 "address": addr_s,
@@ -276,7 +276,7 @@ fn dispatch(
             let mut pos = 0usize;
             let tx = Transaction::decode(&bytes, &mut pos).ok_or("undecodable transaction")?;
             let txid = {
-                let mut c = chain.lock().unwrap();
+                let mut c = chain.lock().unwrap_or_else(|e| e.into_inner());
                 c.accept_tx(tx.clone())?
             };
             p2p.broadcast_tx(&tx);
@@ -284,7 +284,7 @@ fn dispatch(
         }
         "getblock" => {
             let h = params.get("height").and_then(|v| v.as_u64()).ok_or("height required")?;
-            let c = chain.lock().unwrap();
+            let c = chain.lock().unwrap_or_else(|e| e.into_inner());
             let b = c.store.get(h).ok_or("no such block")?;
             Ok(json!({
                 "height": b.header.height,
